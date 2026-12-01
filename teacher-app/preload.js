@@ -33,6 +33,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Reportes Pedagógicos HTML
   loadReport: () => ipcRenderer.invoke('report:load'),
 
+  // Puente Local ELT Live (HTTP + WebSocket 127.0.0.1:47821)
+  notifyBridgeSessionStopped: () => ipcRenderer.invoke('bridge:notifyStopped'),
+  onBridgeStartSession: (callback) => ipcRenderer.on('bridge:startSession', (_event, data) => callback(data)),
+  onBridgeStopSession: (callback) => ipcRenderer.on('bridge:stopSession', (_event, data) => callback(data)),
+  onBridgeTranscriptSegment: (callback) => ipcRenderer.on('bridge:transcriptSegment', (_event, data) => callback(data)),
+
   // Escuchadores de Eventos del Estudiante y Sesión
   onStudentJoined: (callback) => ipcRenderer.on('session:studentJoined', (_event, data) => callback(data)),
   onStudentMicStatus: (callback) => ipcRenderer.on('session:studentMicStatus', (_event, data) => callback(data)),

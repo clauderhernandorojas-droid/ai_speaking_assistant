@@ -13,6 +13,8 @@ const state = {
   durationMinutes: 10,
   secondsRemaining: 600,
   isSessionActive: false,
+  isBridgeSession: false,
+  bridgeSessionId: null,
   isSessionSummaryHandled: false,
   hasEvaluatedSession: false,
   isDemoData: true,
@@ -1518,7 +1520,9 @@ async function executeStartSession() {
 }
 
 async function stopSession() {
+  const wasBridgeSession = Boolean(state.isBridgeSession);
   state.isSessionActive = false;
+  state.isBridgeSession = false;
   clearInterval(state.timerInterval);
   stopTeacherAudioCapture();
   btnToggleSession.disabled = true;
@@ -1530,6 +1534,41 @@ async function stopSession() {
 
   // Guardar el código de la sesión recién concluida para permitir proyecciones post-sesión
   state.lastEvaluatedSessionCode = state.roomCode;
+
+  if (wasBridgeSession) {
+    if (window.electronAPI && typeof window.electronAPI.notifyBridgeSessionStopped === 'function') {
+      try {
+        await window.electronAPI.notifyBridgeSessionStopped();
+      } catch (err) {
+        console.warn('[Bridge] Error notificando detención al proceso principal:', err);
+      }
+    }
+
+    if (state.bridgeSessionId && window.electronAPI && typeof window.electronAPI.updateSession === 'function') {
+      try {
+        await window.electronAPI.updateSession(state.bridgeSessionId, {
+          status: 'completed',
+          raw_transcript: state.sessionTranscript || ''
+        });
+      } catch (err) {
+        console.warn('[Bridge] Error actualizando sesión en SQLite:', err);
+      }
+    }
+    state.bridgeSessionId = null;
+
+    if (studentConnectionPill && !state.studentConnected) {
+      studentConnectionPill.textContent = 'Estudiante Desconectado';
+      studentConnectionPill.className = 'connection-pill disconnected';
+    }
+
+    handleSessionCompleted({
+      verbatimStudentSpeech: (state.sessionTranscript || '').trim(),
+      pronunciationIssues: Array.isArray(state.currentPronunciationIssues) ? state.currentPronunciationIssues : [],
+      needsLevelConfirmation: true,
+      cleanDialogueTurns: []
+    });
+    return;
+  }
 
   // Detener sesión en Supabase y recibir análisis consolidado
   if (window.electronAPI && typeof window.electronAPI.stopRealtimeSession === 'function') {
@@ -2299,7 +2338,143 @@ function setupEventListeners() {
         handleStudentExerciseAnswer(data);
       });
     }
+
+    // Listeners del Puente Local Opcional (ELT Live <-> AISA)
+    if (typeof window.electronAPI.onBridgeStartSession === 'function') {
+      window.electronAPI.onBridgeStartSession((data) => {
+        handleBridgeStartSession(data);
+      });
+    }
+
+    if (typeof window.electronAPI.onBridgeStopSession === 'function') {
+      window.electronAPI.onBridgeStopSession((data) => {
+        handleBridgeStopSession(data);
+      });
+    }
+
+    if (typeof window.electronAPI.onBridgeTranscriptSegment === 'function') {
+      window.electronAPI.onBridgeTranscriptSegment((data) => {
+        handleBridgeTranscriptSegment(data);
+      });
+    }
   }
+
+/**
+ * Inicia una sesión en modo Puente Local (ELT Live) sincronizando UI,
+ * temporizador y SQLite sin abrir sala web ni capturar micrófono duplicado.
+ */
+async function handleBridgeStartSession(payload) {
+  if (!payload) return;
+  console.log('[Bridge UI] Iniciando sesión desde puente ELT Live:', payload);
+
+  // Si ya había una sesión previa activa, detener temporizador y captura local primero
+  if (state.timerInterval) {
+    clearInterval(state.timerInterval);
+    state.timerInterval = null;
+  }
+  stopTeacherAudioCapture();
+
+  // 1. Sincronizar Alumno y Nivel CEFR en la barra superior
+  const targetStudent = payload.studentId || payload.studentName || null;
+  await loadStudentsFromDb(targetStudent);
+
+  const level = (payload.studentLevel || 'B1').toUpperCase();
+  if (studentLevelSelect) {
+    studentLevelSelect.value = level;
+    studentLevelSelect.className = `level-select badge-${level.toLowerCase()}`;
+  }
+  state.targetLevel = level;
+  if (evalLevelLabel) {
+    evalLevelLabel.textContent = level;
+  }
+  if (state.currentStudent) {
+    state.currentStudent.default_level = level;
+  }
+
+  // 2. Sincronizar botones de duración (5 / 10 / 15 min)
+  const duration = [5, 10, 15].includes(Number(payload.durationMinutes)) ? Number(payload.durationMinutes) : 10;
+  state.durationMinutes = duration;
+  state.secondsRemaining = duration * 60;
+  durationBtns.forEach((btn) => {
+    const mins = parseInt(btn.dataset.minutes, 10);
+    btn.classList.toggle('active', mins === duration);
+  });
+  updateTimerDisplay();
+
+  // 3. Limpiar pantalla de sesión anterior
+  transcriptFeed.innerHTML = '';
+  if (transcriptEmptyState) transcriptEmptyState.classList.add('hidden');
+  tabPanes.forEach(pane => (pane.innerHTML = ''));
+  Object.keys(state.feedbackCounts).forEach(cat => {
+    state.feedbackCounts[cat] = 0;
+    updateBadgeCounter(cat);
+  });
+  state.hasEvaluatedSession = false;
+  state.isDemoData = false;
+  state.sessionExercises = [];
+  state.sessionTranscript = '';
+  state.currentPronunciationIssues = [];
+  state.currentModelSpeech = null;
+  state.isModelSpeechProjected = false;
+  renderModelSpeechTab(null);
+
+  const teacherObsEl = document.getElementById('teacher-observations');
+  if (teacherObsEl) teacherObsEl.value = '';
+  if (btnExportReport) btnExportReport.disabled = true;
+  if (btnReanalyze) btnReanalyze.disabled = true;
+
+  // 4. Activar estado visual de sesión puente (sin captura local de micrófono)
+  state.isBridgeSession = true;
+  state.bridgeSessionId = payload.sessionId || null;
+  state.isSessionActive = true;
+  state.isSessionSummaryHandled = false;
+
+  btnToggleSession.disabled = false;
+  btnToggleSession.className = 'btn btn-stop';
+  sessionBtnText.textContent = 'Detener Sesión';
+  sessionTimer.classList.add('running');
+  recordingPulse.classList.remove('hidden');
+  transcriptStatus.textContent = 'Sesión Puente Activa (ELT Live)';
+
+  if (studentConnectionPill) {
+    studentConnectionPill.textContent = `Puente ELT Live: ${payload.studentName || 'Activo'}`;
+    studentConnectionPill.className = 'connection-pill connected';
+  }
+
+  // 5. Arrancar temporizador
+  state.timerInterval = setInterval(() => {
+    if (state.secondsRemaining > 0) {
+      state.secondsRemaining -= 1;
+      updateTimerDisplay();
+    } else {
+      stopSession();
+    }
+  }, 1000);
+}
+
+function handleBridgeStopSession() {
+  console.log('[Bridge UI] Solicitud de detención recibida desde puente ELT Live.');
+  if (state.isSessionActive) {
+    stopSession();
+  }
+}
+
+function handleBridgeTranscriptSegment(data) {
+  if (!data || !data.segmentText || !data.segmentText.trim()) return;
+  const text = data.segmentText.trim();
+
+  if (data.role === 'teacher') {
+    if (transcriptStatus && state.isSessionActive) {
+      transcriptStatus.textContent = 'Transcribiendo puente en vivo...';
+    }
+    addTranscriptTurn('Profesor', text);
+  } else if (data.role === 'student') {
+    handleLiveTranscriptSegment({
+      segmentText: text,
+      pronunciationIssues: Array.isArray(data.pronunciationIssues) ? data.pronunciationIssues : []
+    });
+  }
+}
 
   tabButtons.forEach((btn) => {
     btn.addEventListener('click', () => {

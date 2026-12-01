@@ -1,5 +1,7 @@
 const path = require('path');
 const fs = require('fs');
+const http = require('http');
+const { WebSocketServer } = require('ws');
 const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 
 // Cargar variables de entorno tanto en desarrollo como en la app empaquetada (NSIS / asar)
@@ -327,16 +329,349 @@ ipcMain.handle('report:load', async () => {
   }
 });
 
+// ==============================================================================
+// PUENTE LOCAL OPCIONAL (ELT LIVE <-> AISA) EN 127.0.0.1:47821
+// ==============================================================================
+
+const BRIDGE_HOST = '127.0.0.1';
+const BRIDGE_PORT = 47821;
+const VALID_CEFR_LEVELS = new Set(['A1', 'A2', 'B1', 'B2', 'C1', 'C2']);
+const VALID_DURATIONS = new Set([5, 10, 15]);
+
+let bridgeHttpServer = null;
+let bridgeWss = null;
+
+const bridgeState = {
+  sessionActive: false,
+  sessionId: null,
+  sessionCode: null,
+  studentId: null,
+  studentName: '',
+  studentLevel: 'B1',
+  durationMinutes: 10,
+  queue: [],
+  isProcessingQueue: false,
+  recentContext: ''
+};
+
+function sendBridgeJson(res, statusCode, payload) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+      if (raw.length > 1024 * 1024) {
+        reject(new Error('Payload demasiado grande'));
+        req.destroy();
+      }
+    });
+    req.on('end', () => {
+      if (!raw.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch (err) {
+        reject(new Error('JSON inválido'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+async function processBridgeAudioQueue() {
+  if (bridgeState.isProcessingQueue) return;
+  bridgeState.isProcessingQueue = true;
+
+  try {
+    while (bridgeState.queue.length > 0) {
+      if (!bridgeState.sessionActive) {
+        bridgeState.queue.length = 0;
+        break;
+      }
+
+      const item = bridgeState.queue.shift();
+      if (!item || !item.audioBase64) continue;
+
+      try {
+        const audioBuffer = Buffer.from(item.audioBase64, 'base64');
+        const result = await geminiService.transcribeAudio(
+          audioBuffer,
+          item.mimeType || 'audio/webm',
+          bridgeState.recentContext || ''
+        );
+
+        const transcript = (typeof result === 'string' ? result : (result?.transcript || '')).trim();
+        const pronunciationIssues = (typeof result === 'object' && Array.isArray(result?.pronunciationIssues))
+          ? result.pronunciationIssues
+          : [];
+
+        if (transcript) {
+          bridgeState.recentContext = `${bridgeState.recentContext} ${transcript}`.trim().slice(-300);
+
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('bridge:transcriptSegment', {
+              role: item.role,
+              segmentText: transcript,
+              pronunciationIssues
+            });
+          }
+        }
+      } catch (err) {
+        console.warn(`[BRIDGE] Error transcribiendo audio (${item.role}):`, err?.message || err);
+      }
+    }
+  } finally {
+    bridgeState.isProcessingQueue = false;
+  }
+}
+
+function startBridgeServer() {
+  if (bridgeHttpServer) return;
+
+  bridgeHttpServer = http.createServer(async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    let pathname = '/';
+    try {
+      pathname = new URL(req.url || '/', `http://${BRIDGE_HOST}:${BRIDGE_PORT}`).pathname;
+    } catch (_) {}
+
+    try {
+      if (req.method === 'GET' && pathname === '/api/bridge/status') {
+        sendBridgeJson(res, 200, {
+          ok: true,
+          app: 'AISA',
+          sessionActive: Boolean(bridgeState.sessionActive)
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/bridge/students') {
+        const rows = dbService.getStudents() || [];
+        const students = rows.map((s) => ({
+          id: s.id,
+          name: s.name,
+          default_level: s.default_level || 'B1'
+        }));
+        sendBridgeJson(res, 200, { ok: true, students });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/bridge/session/start') {
+        const body = await readJsonBody(req);
+        const rawName = typeof body.studentName === 'string' ? body.studentName.trim() : '';
+        const studentName = rawName || 'Estudiante';
+        const rawLevel = typeof body.studentLevel === 'string' ? body.studentLevel.trim().toUpperCase() : 'B1';
+        const studentLevel = VALID_CEFR_LEVELS.has(rawLevel) ? rawLevel : 'B1';
+        const parsedDuration = Number(body.durationMinutes);
+        const durationMinutes = VALID_DURATIONS.has(parsedDuration) ? parsedDuration : 10;
+
+        // Buscar alumno existente en SQLite o crearlo / actualizar su nivel
+        const existingList = dbService.getStudents() || [];
+        let student = existingList.find(
+          (s) => s.name && s.name.trim().toLowerCase() === studentName.toLowerCase()
+        );
+
+        if (student) {
+          if (body.studentLevel && student.default_level !== studentLevel) {
+            student = dbService.updateStudent(student.id, { defaultLevel: studentLevel }) || {
+              ...student,
+              default_level: studentLevel
+            };
+          }
+        } else {
+          student = dbService.createStudent(studentName, studentLevel, 'Sincronizado vía puente ELT Live');
+        }
+
+        const sessionCode = `BRIDGE-${Math.floor(100 + Math.random() * 900)}`;
+        let createdSession = null;
+        try {
+          if (student && student.id) {
+            createdSession = dbService.createSession(student.id, sessionCode, durationMinutes);
+          }
+        } catch (dbErr) {
+          console.warn('[BRIDGE] Aviso al crear registro de sesión en SQLite:', dbErr?.message || dbErr);
+        }
+
+        bridgeState.sessionActive = true;
+        bridgeState.sessionId = createdSession ? createdSession.id : null;
+        bridgeState.sessionCode = sessionCode;
+        bridgeState.studentId = student ? student.id : null;
+        bridgeState.studentName = student ? student.name : studentName;
+        bridgeState.studentLevel = (student && student.default_level) ? student.default_level : studentLevel;
+        bridgeState.durationMinutes = durationMinutes;
+        bridgeState.queue = [];
+        bridgeState.recentContext = '';
+
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('bridge:startSession', {
+            studentId: bridgeState.studentId,
+            studentName: bridgeState.studentName,
+            studentLevel: bridgeState.studentLevel,
+            durationMinutes: bridgeState.durationMinutes,
+            sessionCode: bridgeState.sessionCode,
+            sessionId: bridgeState.sessionId
+          });
+        }
+
+        sendBridgeJson(res, 200, {
+          ok: true,
+          sessionActive: true,
+          sessionCode: bridgeState.sessionCode,
+          sessionId: bridgeState.sessionId,
+          student: {
+            id: bridgeState.studentId,
+            name: bridgeState.studentName,
+            default_level: bridgeState.studentLevel
+          },
+          durationMinutes: bridgeState.durationMinutes
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/bridge/session/stop') {
+        bridgeState.sessionActive = false;
+        bridgeState.queue.length = 0;
+
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('bridge:stopSession', { reason: 'bridge_stopped' });
+        }
+
+        sendBridgeJson(res, 200, { ok: true, sessionActive: false });
+        return;
+      }
+
+      sendBridgeJson(res, 404, { ok: false, error: 'Endpoint no encontrado' });
+    } catch (err) {
+      console.error('[BRIDGE HTTP ERROR]', err);
+      sendBridgeJson(res, 400, { ok: false, error: err?.message || String(err) });
+    }
+  });
+
+  bridgeWss = new WebSocketServer({ noServer: true });
+
+  bridgeWss.on('connection', (ws) => {
+    console.log('[BRIDGE WS] Cliente conectado a /ws/bridge-audio');
+
+    ws.on('message', (rawData) => {
+      if (!bridgeState.sessionActive) {
+        return; // Ignorar audio sin consumir tokens si no hay sesión puente activa
+      }
+
+      let msg = null;
+      try {
+        msg = JSON.parse(rawData.toString('utf8'));
+      } catch (_) {
+        return;
+      }
+
+      if (!msg || msg.type !== 'audio_chunk') return;
+      const role = msg.role === 'teacher' ? 'teacher' : (msg.role === 'student' ? 'student' : null);
+      if (!role || typeof msg.audioBase64 !== 'string' || !msg.audioBase64.trim()) return;
+
+      bridgeState.queue.push({
+        role,
+        audioBase64: msg.audioBase64,
+        mimeType: msg.mimeType || 'audio/webm'
+      });
+
+      processBridgeAudioQueue();
+    });
+
+    ws.on('error', (err) => {
+      console.warn('[BRIDGE WS] Error en socket cliente:', err?.message || err);
+    });
+  });
+
+  bridgeHttpServer.on('upgrade', (request, socket, head) => {
+    let pathname = '/';
+    try {
+      pathname = new URL(request.url || '/', `http://${BRIDGE_HOST}:${BRIDGE_PORT}`).pathname;
+    } catch (_) {}
+
+    if (pathname === '/ws/bridge-audio') {
+      bridgeWss.handleUpgrade(request, socket, head, (ws) => {
+        bridgeWss.emit('connection', ws, request);
+      });
+    } else {
+      socket.destroy();
+    }
+  });
+
+  bridgeHttpServer.on('error', (err) => {
+    if (err && err.code === 'EADDRINUSE') {
+      console.warn(`[BRIDGE] Puerto ${BRIDGE_HOST}:${BRIDGE_PORT} ocupado. El puente local se omitirá sin afectar la app.`);
+    } else {
+      console.warn('[BRIDGE] Error en servidor local:', err?.message || err);
+    }
+    bridgeHttpServer = null;
+    bridgeWss = null;
+  });
+
+  bridgeHttpServer.listen(BRIDGE_PORT, BRIDGE_HOST, () => {
+    console.log(`[BRIDGE] Servidor puente local activo en http://${BRIDGE_HOST}:${BRIDGE_PORT} (WS: /ws/bridge-audio)`);
+  });
+}
+
+function stopBridgeServer() {
+  bridgeState.sessionActive = false;
+  bridgeState.queue.length = 0;
+
+  if (bridgeWss) {
+    try {
+      bridgeWss.clients.forEach((client) => {
+        try { client.terminate(); } catch (_) {}
+      });
+      bridgeWss.close();
+    } catch (_) {}
+    bridgeWss = null;
+  }
+
+  if (bridgeHttpServer) {
+    try {
+      bridgeHttpServer.close();
+    } catch (_) {}
+    bridgeHttpServer = null;
+  }
+}
+
+ipcMain.handle('bridge:notifyStopped', async () => {
+  bridgeState.sessionActive = false;
+  bridgeState.queue.length = 0;
+  return { ok: true, sessionActive: false };
+});
+
 // Ciclo de vida de la aplicación
 app.whenReady().then(() => {
   if (process.platform === 'win32') {
     app.setAppUserModelId('com.efl.iaspeakingassistant');
   }
   createWindow();
+  startBridgeServer();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+});
+
+app.on('will-quit', () => {
+  stopBridgeServer();
 });
 
 app.on('window-all-closed', () => {
