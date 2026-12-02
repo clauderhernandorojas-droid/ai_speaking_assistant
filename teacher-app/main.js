@@ -405,7 +405,8 @@ async function processBridgeAudioQueue() {
         const result = await geminiService.transcribeAudio(
           audioBuffer,
           item.mimeType || 'audio/webm',
-          bridgeState.recentContext || ''
+          bridgeState.recentContext || '',
+          { timeoutMs: 6000, preferFastModel: true }
         );
 
         const transcript = (typeof result === 'string' ? result : (result?.transcript || '')).trim();

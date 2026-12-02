@@ -334,7 +334,7 @@ class GeminiService {
    * @param {string} previousContext Contexto previo inmediato del segmento anterior
    * @returns {Promise<{ transcript: string, pronunciationIssues: Array<{ word: string, heardAs: string, issue: string }> }>} Objeto plano serializable puro
    */
-  async transcribeAudio(audioBuffer, mimeType = 'audio/webm', previousContext = '') {
+  async transcribeAudio(audioBuffer, mimeType = 'audio/webm', previousContext = '', options = {}) {
     const apiKey = this.getApiKey();
     console.log('[GEMINI] Clave encontrada:', !!apiKey, 'Longitud:', apiKey ? apiKey.length : 0);
 
@@ -427,15 +427,25 @@ RULES:
       }
     };
 
-    // Usar gemini-3.8-flash como modelo primario para máxima precisión acústica, manteniendo 3.5 en fallback
-    const transcribeModels = [
-      this.primaryModel || 'gemini-3.8-flash',
-      'gemini-3.5-flash',
-      'gemini-3.5-flash-lite'
-    ];
+    // Timeout configurable (15000ms por defecto; ej. 6000ms en transcripción rápida del puente)
+    const timeoutMs = (typeof options?.timeoutMs === 'number' && options.timeoutMs > 0)
+      ? options.timeoutMs
+      : 15000;
+
+    // Cadena de modelos: si preferFastModel está activo (puente rápido), priorizar gemini-3.5-flash
+    // manteniendo toda la cadena de fallback intacta y deduplicada
+    const defaultModels = options?.preferFastModel
+      ? ['gemini-3.5-flash', 'gemini-3.5-flash-lite', this.primaryModel || 'gemini-3.8-flash']
+      : [this.primaryModel || 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
+
+    const transcribeModels = [...new Set(
+      (Array.isArray(options?.preferredModels) && options.preferredModels.length > 0)
+        ? options.preferredModels
+        : defaultModels
+    )];
 
     try {
-      const result = await this.requestGemini('generateContent', payload, 15000, transcribeModels);
+      const result = await this.requestGemini('generateContent', payload, timeoutMs, transcribeModels);
       let rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '';
       rawText = rawText.trim();
 
